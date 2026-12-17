@@ -44,29 +44,36 @@ defmodule ReverseIt.WebSocketHandshake do
   end
 
   defp receive_upgrade(conn, request_ref, config, deadline, %{done?: false} = response) do
-    timeout = max(deadline - System.monotonic_time(:millisecond), 0)
+    case deadline - System.monotonic_time(:millisecond) do
+      remaining when remaining <= 0 ->
+        {:error, conn, :backend_upgrade_timeout, response}
 
-    receive do
-      message ->
-        case Mint.WebSocket.stream(conn, message) do
-          {:ok, conn, responses} ->
-            case reduce_responses(responses, request_ref, config, response) do
-              {:ok, response} -> receive_upgrade(conn, request_ref, config, deadline, response)
-              {:error, reason, response} -> {:error, conn, reason, response}
+      timeout ->
+        receive do
+          message ->
+            case Mint.WebSocket.stream(conn, message) do
+              {:ok, conn, responses} ->
+                case reduce_responses(responses, request_ref, config, response) do
+                  {:ok, response} ->
+                    receive_upgrade(conn, request_ref, config, deadline, response)
+
+                  {:error, reason, response} ->
+                    {:error, conn, reason, response}
+                end
+
+              {:error, conn, reason, responses} ->
+                response = reduce_error_responses(responses, request_ref, config, response)
+                {:error, conn, reason, response}
+
+              :unknown ->
+                receive_upgrade(conn, request_ref, config, deadline, %{
+                  response
+                  | deferred: [message | response.deferred]
+                })
             end
-
-          {:error, conn, reason, responses} ->
-            response = reduce_error_responses(responses, request_ref, config, response)
-            {:error, conn, reason, response}
-
-          :unknown ->
-            receive_upgrade(conn, request_ref, config, deadline, %{
-              response
-              | deferred: [message | response.deferred]
-            })
+        after
+          timeout -> {:error, conn, :backend_upgrade_timeout, response}
         end
-    after
-      timeout -> {:error, conn, :backend_upgrade_timeout, response}
     end
   end
 

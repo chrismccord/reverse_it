@@ -2,7 +2,7 @@ defmodule ReverseIt.BodylessHTTP2Test do
   use ExUnit.Case, async: true
   @moduletag :capture_log
 
-  for {method, status} <- [{:head, 200}, {:get, 204}, {:get, 304}, {:get, 101}] do
+  for {method, status} <- [{:head, 200}, {:get, 204}, {:get, 304}] do
     @method method
     @status status
 
@@ -79,6 +79,62 @@ defmodule ReverseIt.BodylessHTTP2Test do
         assert conn.state == :unset
         assert_receive :upstream_cancelled, 2000
       end
+    end
+  end
+
+  test "get 101: unsolicited switching protocols is rejected immediately and cancels the stream" do
+    start_supervised!({ReverseIt, name: __MODULE__.SwitchingFinch, protocols: [:http2]})
+    owner = self()
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+    on_exit(fn -> :gen_tcp.close(listener) end)
+
+    start_supervised!(
+      {Task,
+       fn ->
+         {:ok, socket} = :gen_tcp.accept(listener)
+         {:ok, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"} = :gen_tcp.recv(socket, 24, 2000)
+         :ok = :gen_tcp.send(socket, frame(4, 0, 0, ""))
+
+         for _ <- 1..3 do
+           {1, stream_id, _payload} = await_frame(socket, 1)
+
+           {headers, _} =
+             HPAX.encode(:no_store, [{":status", "101"}], HPAX.new(4096))
+
+           :ok = :gen_tcp.send(socket, frame(1, 4, stream_id, headers))
+           {3, ^stream_id, <<8::32>>} = await_frame(socket, 3)
+           send(owner, :upstream_cancelled)
+         end
+
+         :gen_tcp.close(socket)
+       end}
+    )
+
+    config =
+      ReverseIt.init(
+        name: __MODULE__.SwitchingFinch,
+        backend: "http://127.0.0.1:#{port}",
+        protocols: [:http2]
+      )
+
+    for handler_mode <- [nil, :passthrough, {:buffer, 0}] do
+      opts =
+        if handler_mode do
+          [
+            response_handler:
+              {ReverseIt.TestResponseHandler, %{owner: self(), mode: handler_mode}}
+          ]
+        else
+          []
+        end
+
+      assert {:error, :unexpected_switching_protocols, conn, _} =
+               request(:get, config, opts, 200)
+
+      assert conn.state == :unset
+      refute_received {:headers, _, _}
+      assert_receive :upstream_cancelled, 2000
     end
   end
 

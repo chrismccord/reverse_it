@@ -125,8 +125,9 @@ defmodule ReverseIt do
     * `:strip_path` - Path prefix to strip from incoming requests before proxying
     * `:connect_timeout` - Backend connection timeout in milliseconds (default: 5_000)
     * `:pool_timeout` - Finch pool checkout timeout in milliseconds (default: 5_000)
-    * `:response_header_timeout` - Time to wait for backend response headers in streaming paths (default: 30_000)
+    * `:response_header_timeout` - Wall-clock deadline to receive backend response headers (default: 30_000)
     * `:upstream_idle_timeout` - Rolling idle timeout while receiving backend data (default: 55_000)
+    * `:upstream_response_timeout` - Total wall-clock deadline for receiving a backend response in milliseconds, or `:infinity` (default: `:infinity`)
     * `:request_body_read_timeout` - Rolling timeout while reading client request bodies (default: 55_000)
     * `:max_request_body_size` - Maximum request body size in bytes (default: 100MB, `:infinity` for unlimited)
     * `:request_body_buffer_size` - Bytes buffered before switching to request streaming (default: 1MB)
@@ -139,6 +140,8 @@ defmodule ReverseIt do
     * `:forwarded_headers` - `:append`, `:replace`, or `false` for X-Forwarded-* behavior (default: :append)
     * `:protocols` - List of supported upstream protocols (default: [:http1])
     * `:max_websocket_frame_size` - Maximum WebSocket frame/message size (default: 16MB)
+    * `:max_websocket_frames_per_second` - Maximum WebSocket frames per second per direction, or `:infinity` (default: 1_000)
+    * `:max_websocket_frame_burst` - Maximum WebSocket frame burst and single-read frame budget per direction (default: `:max_websocket_frames_per_second`)
 
   ## Connection Pooling
 

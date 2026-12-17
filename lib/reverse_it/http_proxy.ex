@@ -195,7 +195,8 @@ defmodule ReverseIt.HTTPProxy do
 
   defp do_stream_response_with_finch(request, acc, retries_left, connect_retries_left) do
     config = acc.config
-    opts = [pool_timeout: config.pool_timeout, receive_timeout: config.upstream_idle_timeout]
+    opts = finch_stream_opts(config)
+    acc = maybe_set_header_deadline(acc, request)
 
     case Finch.stream_while(request, config.name, acc, &ResponseStream.event/2, opts) do
       {:ok, acc} ->
@@ -243,6 +244,10 @@ defmodule ReverseIt.HTTPProxy do
 
   defp send_proxy_error(conn, _config, :invalid_response_header) do
     send_error_response(conn, 502, "Bad Gateway: Invalid response header")
+  end
+
+  defp send_proxy_error(conn, _config, :unexpected_switching_protocols) do
+    send_error_response(conn, 502, "Bad Gateway: Unexpected switching protocols")
   end
 
   defp send_proxy_error(conn, _config, :request_body_too_large) do
@@ -296,7 +301,8 @@ defmodule ReverseIt.HTTPProxy do
     {:data, chunk, %{acc | request_body_chunk: nil}}
   end
 
-  defp next_request_body(%{request_body_done?: true} = acc), do: {:done, acc}
+  defp next_request_body(%{request_body_done?: true} = acc),
+    do: {:done, put_header_deadline(acc)}
 
   defp next_request_body(acc) do
     opts = [
@@ -323,7 +329,7 @@ defmodule ReverseIt.HTTPProxy do
 
     case ensure_request_body_limit(request_bytes, acc.config) do
       :ok when chunk == "" and done? ->
-        {:done, acc}
+        {:done, put_header_deadline(acc)}
 
       :ok ->
         {:data, chunk, acc}
@@ -444,23 +450,50 @@ defmodule ReverseIt.HTTPProxy do
   end
 
   defp stream_response_with_mint(conn, mint_conn, ref, config, request_options) do
-    receive_response(response_acc(conn, config, request_options), mint_conn, ref)
-  end
+    now = System.monotonic_time(:millisecond)
+    header_deadline = now + config.response_header_timeout
 
-  defp receive_response(acc, mint_conn, ref) do
-    timeout =
-      if acc.headers_received? do
-        acc.config.upstream_idle_timeout
-      else
-        acc.config.response_header_timeout
+    {response_deadline, initial_timeout} =
+      case config.upstream_response_timeout do
+        :infinity ->
+          {nil, config.response_header_timeout}
+
+        timeout ->
+          {now + timeout, min(config.response_header_timeout, timeout)}
       end
 
+    acc = response_acc(conn, config, request_options)
+    receive_response(acc, mint_conn, ref, header_deadline, response_deadline, initial_timeout)
+  end
+
+  defp receive_response(acc, mint_conn, ref, header_deadline, response_deadline, timeout) do
     case Mint.HTTP.recv(mint_conn, 0, timeout) do
       {:ok, mint_conn, responses} ->
         case process_responses(acc, responses, ref) do
-          {:cont, acc} -> receive_response(acc, mint_conn, ref)
-          {:done, acc} -> ResponseStream.finish(acc)
-          {:halt, %{failure: {:error, reason}} = acc} -> ResponseStream.fail(acc, reason)
+          {:cont, acc} ->
+            case next_mint_recv_timeout(acc, header_deadline, response_deadline) do
+              {:ok, next_timeout} ->
+                receive_response(
+                  acc,
+                  mint_conn,
+                  ref,
+                  header_deadline,
+                  response_deadline,
+                  next_timeout
+                )
+
+              :timeout ->
+                ResponseStream.fail(
+                  acc,
+                  mint_receive_error(acc, %Mint.TransportError{reason: :timeout})
+                )
+            end
+
+          {:done, acc} ->
+            ResponseStream.finish(acc)
+
+          {:halt, %{failure: {:error, reason}} = acc} ->
+            ResponseStream.fail(acc, reason)
         end
 
       {:error, _mint_conn, reason, responses} ->
@@ -469,6 +502,68 @@ defmodule ReverseIt.HTTPProxy do
           {_, acc} -> ResponseStream.fail(acc, mint_receive_error(acc, reason))
         end
     end
+  end
+
+  defp next_mint_recv_timeout(%{headers_received?: true, config: config}, _header_deadline, nil) do
+    {:ok, config.upstream_idle_timeout}
+  end
+
+  defp next_mint_recv_timeout(
+         %{headers_received?: true, config: config},
+         _header_deadline,
+         response_deadline
+       ) do
+    remaining = response_deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      :timeout
+    else
+      {:ok, min(config.upstream_idle_timeout, remaining)}
+    end
+  end
+
+  defp next_mint_recv_timeout(%{headers_received?: false}, header_deadline, response_deadline) do
+    deadline =
+      if response_deadline do
+        min(header_deadline, response_deadline)
+      else
+        header_deadline
+      end
+
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      :timeout
+    else
+      {:ok, remaining}
+    end
+  end
+
+  defp finch_stream_opts(config) do
+    case config.upstream_response_timeout do
+      :infinity ->
+        [
+          pool_timeout: config.pool_timeout,
+          receive_timeout: config.upstream_idle_timeout
+        ]
+
+      timeout ->
+        [
+          pool_timeout: config.pool_timeout,
+          receive_timeout: min(config.upstream_idle_timeout, timeout),
+          request_timeout: timeout
+        ]
+    end
+  end
+
+  defp maybe_set_header_deadline(acc, %{body: {:stream, _}}), do: acc
+  defp maybe_set_header_deadline(acc, _request), do: put_header_deadline(acc)
+
+  defp put_header_deadline(acc) do
+    %{
+      acc
+      | header_deadline: System.monotonic_time(:millisecond) + acc.config.response_header_timeout
+    }
   end
 
   defp process_responses(acc, [], _ref), do: {:cont, acc}

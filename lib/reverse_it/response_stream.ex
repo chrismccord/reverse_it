@@ -13,6 +13,7 @@ defmodule ReverseIt.ResponseStream do
       method: conn.method,
       status: nil,
       headers_received?: false,
+      header_deadline: nil,
       headers: [],
       sent?: false,
       response_bytes: 0,
@@ -27,6 +28,20 @@ defmodule ReverseIt.ResponseStream do
     }
   end
 
+  # HTTPProxy never sends an Upgrade header, so any 101 from an upstream on an
+  # ordinary HTTP request is unsolicited and must not be relayed or returned to
+  # a pooled connection.
+  def event({:status, 101}, acc), do: halt(acc, :unexpected_switching_protocols)
+
+  def event({:status, status}, %{header_deadline: deadline, headers_received?: false} = acc)
+      when is_integer(deadline) do
+    if System.monotonic_time(:millisecond) > deadline do
+      halt(acc, {:response_headers, %Mint.TransportError{reason: :timeout}})
+    else
+      {:cont, %{acc | status: status}}
+    end
+  end
+
   def event({:status, status}, acc), do: {:cont, %{acc | status: status}}
 
   # Mint emits chunked trailers as a second headers event. Like Finch's explicit
@@ -34,23 +49,28 @@ defmodule ReverseIt.ResponseStream do
   def event({:headers, _trailers}, %{headers_received?: true} = acc), do: {:cont, acc}
 
   def event({:headers, headers}, acc) do
-    headers = acc.headers ++ headers
+    if header_deadline_exceeded?(acc) do
+      halt(acc, {:response_headers, %Mint.TransportError{reason: :timeout}})
+    else
+      headers = acc.headers ++ headers
 
-    case Headers.response_headers(headers, acc.config) do
-      {:error, reason} ->
-        halt(acc, reason)
+      case Headers.response_headers(headers, acc.config) do
+        {:error, reason} ->
+          halt(acc, reason)
 
-      {:ok, _headers} when acc.status in 100..199 and acc.status != 101 ->
-        {:cont, %{acc | status: nil, headers: []}}
+        {:ok, _headers} when acc.status in 100..199 ->
+          {:cont, %{acc | status: nil, headers: []}}
 
-      {:ok, headers} ->
-        acc = %{acc | headers: headers, headers_received?: true}
+        {:ok, headers} ->
+          acc = %{acc | headers: headers, headers_received?: true}
 
-        if send_body?(acc) and content_length_exceeds?(headers, acc.config.max_response_body_size) do
-          halt(acc, :response_body_too_large)
-        else
-          prepare(acc)
-        end
+          if send_body?(acc) and
+               content_length_exceeds?(headers, acc.config.max_response_body_size) do
+            halt(acc, :response_body_too_large)
+          else
+            prepare(acc)
+          end
+      end
     end
   end
 
@@ -262,6 +282,12 @@ defmodule ReverseIt.ResponseStream do
   defp send_body?(%{method: "HEAD"}), do: false
   defp send_body?(%{status: status}) when status in 100..199 or status in [204, 304], do: false
   defp send_body?(_), do: true
+
+  defp header_deadline_exceeded?(%{header_deadline: nil}), do: false
+
+  defp header_deadline_exceeded?(%{header_deadline: deadline}) do
+    System.monotonic_time(:millisecond) > deadline
+  end
 
   defp exceeds?(_, :infinity), do: false
   defp exceeds?(size, limit), do: size > limit

@@ -9,6 +9,9 @@ defmodule ReverseIt.WebSocketProxy do
 
   @behaviour WebSock
 
+  @frame_token_scale 1_000
+  @max_wire_frame_header_bytes 14
+
   defstruct [
     :config,
     :conn,
@@ -18,7 +21,11 @@ defmodule ReverseIt.WebSocketProxy do
     :backend_upgrade_timer,
     initial_backend_data: <<>>,
     pending_frames: [],
-    pending_bytes: 0
+    pending_bytes: 0,
+    backend_frame_tokens: nil,
+    backend_frame_tokens_at: nil,
+    client_frame_tokens: nil,
+    client_frame_tokens_at: nil
   ]
 
   @type t :: %__MODULE__{
@@ -30,7 +37,11 @@ defmodule ReverseIt.WebSocketProxy do
           backend_upgrade_timer: reference() | nil,
           initial_backend_data: binary(),
           pending_frames: [Mint.WebSocket.frame()],
-          pending_bytes: non_neg_integer()
+          pending_bytes: non_neg_integer(),
+          backend_frame_tokens: non_neg_integer() | nil,
+          backend_frame_tokens_at: integer() | nil,
+          client_frame_tokens: non_neg_integer() | nil,
+          client_frame_tokens_at: integer() | nil
         }
 
   @doc """
@@ -117,15 +128,20 @@ defmodule ReverseIt.WebSocketProxy do
         :pong -> {:pong, data}
       end
 
-    cond do
-      byte_size(data) > state.config.max_websocket_frame_size ->
-        {:stop, :message_too_large, {1009, "message too large"}, state}
+    if byte_size(data) > state.config.max_websocket_frame_size do
+      {:stop, :message_too_large, {1009, "message too large"}, state}
+    else
+      case consume_client_frame(state) do
+        {:ok, state} ->
+          if state.websocket == nil do
+            buffer_pending_frame(frame, data, state)
+          else
+            send_frame_to_backend(frame, state)
+          end
 
-      state.websocket == nil ->
-        buffer_pending_frame(frame, data, state)
-
-      true ->
-        send_frame_to_backend(frame, state)
+        :limit_exceeded ->
+          {:stop, :frame_rate_limit, {1008, "frame rate limit exceeded"}, state}
+      end
     end
   end
 
@@ -133,51 +149,31 @@ defmodule ReverseIt.WebSocketProxy do
   Handles control frames from the client.
   """
   @impl WebSock
-  def handle_control({data, opcode: :ping}, state) do
-    # If WebSocket isn't ready yet, ignore ping
-    if state.websocket == nil do
-      {:ok, state}
-    else
-      # Forward ping to backend
-      case Mint.WebSocket.encode(state.websocket, {:ping, data}) do
-        {:ok, websocket, encoded_data} ->
-          case Mint.WebSocket.stream_request_body(state.conn, state.request_ref, encoded_data) do
-            {:ok, conn} ->
-              {:ok, %{state | conn: conn, websocket: websocket}}
+  def handle_control({data, opcode: opcode}, state) when opcode in [:ping, :pong] do
+    case consume_client_frame(state) do
+      {:ok, state} ->
+        if state.websocket == nil do
+          {:ok, state}
+        else
+          case Mint.WebSocket.encode(state.websocket, {opcode, data}) do
+            {:ok, websocket, encoded_data} ->
+              case Mint.WebSocket.stream_request_body(state.conn, state.request_ref, encoded_data) do
+                {:ok, conn} ->
+                  {:ok, %{state | conn: conn, websocket: websocket}}
 
-            {:error, conn, reason} ->
-              Logger.error("Failed to send ping to backend: #{inspect(reason)}")
-              {:stop, :normal, %{state | conn: conn}}
+                {:error, conn, reason} ->
+                  Logger.error("Failed to send #{opcode} to backend: #{inspect(reason)}")
+                  {:stop, :normal, %{state | conn: conn}}
+              end
+
+            {:error, websocket, reason} ->
+              Logger.error("Failed to encode #{opcode}: #{inspect(reason)}")
+              {:stop, :normal, %{state | websocket: websocket}}
           end
+        end
 
-        {:error, websocket, reason} ->
-          Logger.error("Failed to encode ping: #{inspect(reason)}")
-          {:stop, :normal, %{state | websocket: websocket}}
-      end
-    end
-  end
-
-  def handle_control({data, opcode: :pong}, state) do
-    # If WebSocket isn't ready yet, ignore pong
-    if state.websocket == nil do
-      {:ok, state}
-    else
-      # Forward pong to backend
-      case Mint.WebSocket.encode(state.websocket, {:pong, data}) do
-        {:ok, websocket, encoded_data} ->
-          case Mint.WebSocket.stream_request_body(state.conn, state.request_ref, encoded_data) do
-            {:ok, conn} ->
-              {:ok, %{state | conn: conn, websocket: websocket}}
-
-            {:error, conn, reason} ->
-              Logger.error("Failed to send pong to backend: #{inspect(reason)}")
-              {:stop, :normal, %{state | conn: conn}}
-          end
-
-        {:error, websocket, reason} ->
-          Logger.error("Failed to encode pong: #{inspect(reason)}")
-          {:stop, :normal, %{state | websocket: websocket}}
-      end
+      :limit_exceeded ->
+        {:stop, :frame_rate_limit, {1008, "frame rate limit exceeded"}, state}
     end
   end
 
@@ -307,71 +303,321 @@ defmodule ReverseIt.WebSocketProxy do
     end
   end
 
-  defp process_backend_responses([], state), do: {:ok, state}
+  defp process_backend_responses(responses, state) do
+    process_backend_responses(responses, state, [])
+  end
 
-  defp process_backend_responses([response | rest], state) do
+  defp process_backend_responses([], state, []), do: {:ok, state}
+
+  defp process_backend_responses([], state, acc_frames) do
+    {:push, Enum.reverse(acc_frames), state}
+  end
+
+  defp process_backend_responses([response | rest], state, acc_frames) do
     case response do
       {:data, ref, data} when ref == state.request_ref ->
-        # Decode WebSocket frames from backend
-        case Mint.WebSocket.decode(state.websocket, data) do
-          {:ok, websocket, frames} ->
-            state = %{state | websocket: websocket}
+        case consume_backend_frames(state, data) do
+          {:ok, tokens, updated_at} ->
+            case Mint.WebSocket.decode(state.websocket, data) do
+              {:ok, websocket, frames} ->
+                state = %{
+                  state
+                  | websocket: websocket,
+                    backend_frame_tokens: tokens,
+                    backend_frame_tokens_at: updated_at
+                }
 
-            if backend_websocket_size_ok?(frames, websocket, state.config) do
-              forward_frames_to_client(frames, rest, state)
-            else
-              {:stop, :backend_message_too_large, {1009, "message too large"}, state}
+                if backend_websocket_size_ok?(frames, websocket, state.config) do
+                  collect_frames_for_client(frames, rest, state, acc_frames)
+                else
+                  {:stop, :backend_message_too_large, {1009, "message too large"}, state}
+                end
+
+              {:error, websocket, reason} ->
+                Logger.error("Failed to decode backend frame: #{inspect(reason)}")
+                stop_normal(%{state | websocket: websocket}, acc_frames)
             end
 
-          {:error, websocket, reason} ->
-            Logger.error("Failed to decode backend frame: #{inspect(reason)}")
-            {:stop, :normal, %{state | websocket: websocket}}
+          :limit_exceeded ->
+            {:stop, :backend_frame_rate_limit, {1008, "frame rate limit exceeded"}, state}
         end
 
       {:error, ref, reason} when ref == state.request_ref ->
         Logger.error("Backend connection error: #{inspect(reason)}")
-        {:stop, :normal, state}
+        stop_normal(state, acc_frames)
 
       {:done, ref} when ref == state.request_ref ->
         # Backend closed connection
-        {:stop, :normal, state}
+        stop_normal(state, acc_frames)
 
       _other ->
-        process_backend_responses(rest, state)
+        process_backend_responses(rest, state, acc_frames)
     end
   end
 
-  defp forward_frames_to_client([], remaining_responses, state) do
-    process_backend_responses(remaining_responses, state)
+  defp collect_frames_for_client([], remaining_responses, state, acc_frames) do
+    process_backend_responses(remaining_responses, state, acc_frames)
   end
 
-  defp forward_frames_to_client([frame | rest], remaining_responses, state) do
-    case frame do
-      {opcode, _data} when opcode in [:text, :binary, :ping, :pong] ->
-        case forward_frames_to_client(rest, remaining_responses, state) do
-          {:ok, state} ->
-            {:push, [frame], state}
+  defp collect_frames_for_client(
+         [{opcode, _data} = frame | rest],
+         remaining_responses,
+         state,
+         acc_frames
+       )
+       when opcode in [:text, :binary, :ping, :pong] do
+    collect_frames_for_client(rest, remaining_responses, state, [frame | acc_frames])
+  end
 
-          {:push, frames, state} ->
-            {:push, [frame | frames], state}
+  defp collect_frames_for_client(
+         [{:close, code, reason} | _rest],
+         _remaining_responses,
+         state,
+         []
+       ) do
+    {:stop, :normal, {code, reason}, state}
+  end
 
-          {:stop, :normal, state} ->
-            {:stop, :normal, 1000, [frame], state}
+  defp collect_frames_for_client(
+         [{:close, code, reason} | _rest],
+         _remaining_responses,
+         state,
+         acc_frames
+       ) do
+    {:stop, :normal, {code, reason}, Enum.reverse(acc_frames), state}
+  end
 
-          {:stop, reason, close_detail, state} ->
-            {:stop, reason, close_detail, [frame], state}
+  defp collect_frames_for_client([:close | _rest], _remaining_responses, state, []) do
+    {:stop, :normal, 1000, state}
+  end
 
-          {:stop, reason, close_detail, frames, state} ->
-            {:stop, reason, close_detail, [frame | frames], state}
+  defp collect_frames_for_client([:close | _rest], _remaining_responses, state, acc_frames) do
+    {:stop, :normal, 1000, Enum.reverse(acc_frames), state}
+  end
+
+  defp stop_normal(state, []), do: {:stop, :normal, state}
+  defp stop_normal(state, acc_frames), do: {:stop, :normal, 1000, Enum.reverse(acc_frames), state}
+
+  defp consume_backend_frames(
+         %{
+           config: %{
+             max_websocket_frames_per_second: :infinity,
+             max_websocket_frame_burst: :infinity
+           }
+         } = state,
+         _data
+       ) do
+    {:ok, state.backend_frame_tokens, state.backend_frame_tokens_at}
+  end
+
+  defp consume_backend_frames(
+         %{
+           config: %{
+             max_websocket_frames_per_second: :infinity,
+             max_websocket_frame_burst: burst
+           }
+         } = state,
+         data
+       ) do
+    case count_wire_frames(websocket_buffer(state.websocket), data, burst) do
+      {:ok, _count} -> {:ok, state.backend_frame_tokens, state.backend_frame_tokens_at}
+      :limit_exceeded -> :limit_exceeded
+    end
+  end
+
+  defp consume_backend_frames(
+         %{
+           config: %{
+             max_websocket_frames_per_second: rate,
+             max_websocket_frame_burst: burst
+           }
+         } = state,
+         data
+       ) do
+    now = System.monotonic_time(:millisecond)
+
+    tokens =
+      refill_tokens(
+        state.backend_frame_tokens,
+        state.backend_frame_tokens_at,
+        now,
+        rate,
+        burst
+      )
+
+    max_allowed = div(tokens, @frame_token_scale)
+
+    case count_wire_frames(websocket_buffer(state.websocket), data, max_allowed) do
+      {:ok, count} ->
+        {:ok, tokens - count * @frame_token_scale, now}
+
+      :limit_exceeded ->
+        :limit_exceeded
+    end
+  end
+
+  defp consume_client_frame(%{config: %{max_websocket_frames_per_second: :infinity}} = state) do
+    {:ok, state}
+  end
+
+  defp consume_client_frame(
+         %{
+           config: %{
+             max_websocket_frames_per_second: rate,
+             max_websocket_frame_burst: burst
+           }
+         } = state
+       ) do
+    now = System.monotonic_time(:millisecond)
+
+    tokens =
+      refill_tokens(
+        state.client_frame_tokens,
+        state.client_frame_tokens_at,
+        now,
+        rate,
+        burst
+      )
+
+    if tokens >= @frame_token_scale do
+      {:ok,
+       %{
+         state
+         | client_frame_tokens: tokens - @frame_token_scale,
+           client_frame_tokens_at: now
+       }}
+    else
+      :limit_exceeded
+    end
+  end
+
+  defp refill_tokens(nil, _updated_at, _now, _rate, burst) do
+    burst * @frame_token_scale
+  end
+
+  defp refill_tokens(tokens, updated_at, now, rate, burst) do
+    elapsed = max(now - updated_at, 0)
+    min(burst * @frame_token_scale, tokens + elapsed * rate)
+  end
+
+  defp websocket_buffer(%{buffer: buffer}) when is_binary(buffer), do: buffer
+  defp websocket_buffer(_websocket), do: <<>>
+
+  defp count_wire_frames(<<>>, data, max_allowed) do
+    count_frames_in_binary(data, 0, max_allowed)
+  end
+
+  defp count_wire_frames(buffer, data, max_allowed) do
+    buf_len = byte_size(buffer)
+
+    header_bytes =
+      if buf_len >= @max_wire_frame_header_bytes do
+        binary_part(buffer, 0, @max_wire_frame_header_bytes)
+      else
+        take = min(@max_wire_frame_header_bytes - buf_len, byte_size(data))
+        buffer <> binary_part(data, 0, take)
+      end
+
+    case parse_wire_frame_header(header_bytes) do
+      :incomplete ->
+        {:ok, 0}
+
+      {:ok, header_len, payload_len} ->
+        frame_len = header_len + payload_len
+        total_available = buf_len + byte_size(data)
+
+        cond do
+          total_available < frame_len ->
+            {:ok, 0}
+
+          max_allowed < 1 ->
+            :limit_exceeded
+
+          frame_len >= buf_len ->
+            consumed_from_data = frame_len - buf_len
+            <<_::binary-size(^consumed_from_data), rest::binary>> = data
+            count_frames_in_binary(rest, 1, max_allowed)
+
+          true ->
+            count_frames_in_binary(buffer <> data, 0, max_allowed)
         end
-
-      {:close, code, reason} ->
-        {:stop, :normal, {code, reason}, state}
-
-      :close ->
-        {:stop, :normal, 1000, state}
     end
   end
+
+  defp parse_wire_frame_header(<<_::8, masked::1, 127::7, len::64, _rest::binary>>),
+    do: {:ok, 10 + masked * 4, len}
+
+  defp parse_wire_frame_header(<<_::8, masked::1, 126::7, len::16, _rest::binary>>),
+    do: {:ok, 4 + masked * 4, len}
+
+  defp parse_wire_frame_header(<<_::8, masked::1, len::7, _rest::binary>>) when len < 126,
+    do: {:ok, 2 + masked * 4, len}
+
+  defp parse_wire_frame_header(_incomplete), do: :incomplete
+
+  defp count_frames_in_binary(
+         <<_::8, 0::1, len::7, _::binary-size(len), rest::binary>>,
+         count,
+         max_allowed
+       )
+       when len < 126 do
+    if count >= max_allowed,
+      do: :limit_exceeded,
+      else: count_frames_in_binary(rest, count + 1, max_allowed)
+  end
+
+  defp count_frames_in_binary(
+         <<_::8, 0::1, 126::7, len::16, _::binary-size(len), rest::binary>>,
+         count,
+         max_allowed
+       ) do
+    if count >= max_allowed,
+      do: :limit_exceeded,
+      else: count_frames_in_binary(rest, count + 1, max_allowed)
+  end
+
+  defp count_frames_in_binary(
+         <<_::8, 0::1, 127::7, len::64, _::binary-size(len), rest::binary>>,
+         count,
+         max_allowed
+       ) do
+    if count >= max_allowed,
+      do: :limit_exceeded,
+      else: count_frames_in_binary(rest, count + 1, max_allowed)
+  end
+
+  defp count_frames_in_binary(
+         <<_::8, 1::1, len::7, _::32, _::binary-size(len), rest::binary>>,
+         count,
+         max_allowed
+       )
+       when len < 126 do
+    if count >= max_allowed,
+      do: :limit_exceeded,
+      else: count_frames_in_binary(rest, count + 1, max_allowed)
+  end
+
+  defp count_frames_in_binary(
+         <<_::8, 1::1, 126::7, len::16, _::32, _::binary-size(len), rest::binary>>,
+         count,
+         max_allowed
+       ) do
+    if count >= max_allowed,
+      do: :limit_exceeded,
+      else: count_frames_in_binary(rest, count + 1, max_allowed)
+  end
+
+  defp count_frames_in_binary(
+         <<_::8, 1::1, 127::7, len::64, _::32, _::binary-size(len), rest::binary>>,
+         count,
+         max_allowed
+       ) do
+    if count >= max_allowed,
+      do: :limit_exceeded,
+      else: count_frames_in_binary(rest, count + 1, max_allowed)
+  end
+
+  defp count_frames_in_binary(_incomplete_or_empty, count, _max_allowed), do: {:ok, count}
 
   defp send_frame_to_backend(frame, state) do
     case Mint.WebSocket.encode(state.websocket, frame) do

@@ -9,6 +9,7 @@ defmodule ReverseIt.Config do
   @default_max_response_header_bytes 64 * 1024
   @default_max_request_header_bytes 64 * 1024
   @default_max_websocket_frame_size 16 * 1024 * 1024
+  @default_max_websocket_frames_per_second 1_000
 
   defstruct [
     :name,
@@ -26,6 +27,7 @@ defmodule ReverseIt.Config do
     :response_header_retries,
     :connect_retries,
     :upstream_idle_timeout,
+    :upstream_response_timeout,
     :upstream_send_timeout,
     :request_body_read_timeout,
     :protocols,
@@ -47,6 +49,8 @@ defmodule ReverseIt.Config do
     :websocket_backend_upgrade_timeout,
     :max_websocket_upgrade_response_body_size,
     :max_websocket_frame_size,
+    :max_websocket_frames_per_second,
+    :max_websocket_frame_burst,
     :max_websocket_pending_bytes,
     :max_websocket_pending_frames,
     :websocket_compress,
@@ -72,6 +76,7 @@ defmodule ReverseIt.Config do
           response_header_retries: non_neg_integer(),
           connect_retries: non_neg_integer(),
           upstream_idle_timeout: non_neg_integer(),
+          upstream_response_timeout: non_neg_integer() | :infinity,
           upstream_send_timeout: non_neg_integer(),
           request_body_read_timeout: non_neg_integer(),
           protocols: [:http1 | :http2],
@@ -93,6 +98,8 @@ defmodule ReverseIt.Config do
           websocket_backend_upgrade_timeout: non_neg_integer(),
           max_websocket_upgrade_response_body_size: non_neg_integer(),
           max_websocket_frame_size: pos_integer(),
+          max_websocket_frames_per_second: pos_integer() | :infinity,
+          max_websocket_frame_burst: pos_integer() | :infinity,
           max_websocket_pending_bytes: non_neg_integer(),
           max_websocket_pending_frames: non_neg_integer(),
           websocket_compress: boolean(),
@@ -119,6 +126,7 @@ defmodule ReverseIt.Config do
     * `:response_header_retries` - Retries for replay-safe requests that fail before response headers (default: 0)
     * `:connect_retries` - Retries, for any method, when a pooled upstream connection fails to open; nothing was sent (default: 1)
     * `:upstream_idle_timeout` - Rolling idle timeout for backend data (default: 55_000)
+    * `:upstream_response_timeout` - Total wall-clock deadline for receiving a backend response in milliseconds, or `:infinity` (default: `:infinity`)
     * `:upstream_send_timeout` - Socket write timeout for direct HTTP/WebSocket connections (default: 55_000); configure on the supervisor child for pooled HTTP
     * `:request_body_read_timeout` - Rolling timeout while reading client request bodies (default: 55_000)
     * `:protocols` - List of supported upstream HTTP protocols (default: [:http1])
@@ -139,6 +147,8 @@ defmodule ReverseIt.Config do
     * `:websocket_backend_upgrade_timeout` - Backend WebSocket upgrade timeout (default: 5_000)
     * `:max_websocket_upgrade_response_body_size` - Buffered upgrade rejection body limit (default: 64KB); a smaller `:max_response_body_size` also applies
     * `:max_websocket_frame_size` - Maximum client/backend WebSocket message size (default: 16MB)
+    * `:max_websocket_frames_per_second` - Maximum WebSocket frames per second per direction, or `:infinity` to disable (default: 1_000)
+    * `:max_websocket_frame_burst` - Maximum WebSocket frame burst and single-read frame budget per direction, or `:infinity` (default: `:max_websocket_frames_per_second`)
     * `:max_websocket_pending_bytes` - Maximum frames buffered before backend upgrade (default: 1MB)
     * `:max_websocket_pending_frames` - Maximum frame count buffered before backend upgrade (default: 16)
     * `:websocket_compress` - Negotiate client WebSocket compression (default: false)
@@ -162,7 +172,8 @@ defmodule ReverseIt.Config do
          {:ok, port} <- validate_port(uri.port, scheme),
          {:ok, name} <- fetch_name(opts),
          {:ok, config} <- build_config(opts, name, scheme, host, port, uri),
-         :ok <- validate_connection_config(config) do
+         :ok <- validate_connection_config(config),
+         :ok <- validate_websocket_rate_config(config) do
       {:ok, config}
     end
   end
@@ -261,6 +272,13 @@ defmodule ReverseIt.Config do
   # Private functions
 
   defp build_config(opts, name, scheme, host, port, uri) do
+    max_websocket_frames_per_second =
+      Keyword.get(
+        opts,
+        :max_websocket_frames_per_second,
+        @default_max_websocket_frames_per_second
+      )
+
     with {:ok, connect_ip} <- validate_connect_ip(Keyword.get(opts, :connect_ip)),
          {:ok, protocols} <- validate_protocols(Keyword.get(opts, :protocols, [:http1])),
          {:ok, add_headers} <- validate_add_headers(Keyword.get(opts, :add_headers, [])),
@@ -286,6 +304,7 @@ defmodule ReverseIt.Config do
              response_header_retries: Keyword.get(opts, :response_header_retries, 0),
              connect_retries: Keyword.get(opts, :connect_retries, 1),
              upstream_idle_timeout: Keyword.get(opts, :upstream_idle_timeout, 55_000),
+             upstream_response_timeout: Keyword.get(opts, :upstream_response_timeout, :infinity),
              upstream_send_timeout: Keyword.get(opts, :upstream_send_timeout, 55_000),
              request_body_read_timeout: Keyword.get(opts, :request_body_read_timeout, 55_000),
              protocols: protocols,
@@ -316,6 +335,9 @@ defmodule ReverseIt.Config do
                Keyword.get(opts, :max_websocket_upgrade_response_body_size, 65_536),
              max_websocket_frame_size:
                Keyword.get(opts, :max_websocket_frame_size, @default_max_websocket_frame_size),
+             max_websocket_frames_per_second: max_websocket_frames_per_second,
+             max_websocket_frame_burst:
+               Keyword.get(opts, :max_websocket_frame_burst, max_websocket_frames_per_second),
              max_websocket_pending_bytes:
                Keyword.get(opts, :max_websocket_pending_bytes, @default_request_body_buffer_size),
              max_websocket_pending_frames: Keyword.get(opts, :max_websocket_pending_frames, 16),
@@ -495,6 +517,7 @@ defmodule ReverseIt.Config do
       {:response_header_retries, :non_negative_integer},
       {:connect_retries, :non_negative_integer},
       {:upstream_idle_timeout, :non_negative_integer},
+      {:upstream_response_timeout, :non_negative_integer_or_infinity},
       {:upstream_send_timeout, :non_negative_integer},
       {:request_body_read_timeout, :non_negative_integer},
       {:max_request_body_size, :non_negative_integer_or_infinity},
@@ -510,6 +533,8 @@ defmodule ReverseIt.Config do
       {:websocket_backend_upgrade_timeout, :non_negative_integer},
       {:max_websocket_upgrade_response_body_size, :non_negative_integer},
       {:max_websocket_frame_size, :positive_integer},
+      {:max_websocket_frames_per_second, :positive_integer_or_infinity},
+      {:max_websocket_frame_burst, :positive_integer_or_infinity},
       {:max_websocket_pending_bytes, :non_negative_integer},
       {:max_websocket_pending_frames, :non_negative_integer}
     ]
@@ -527,6 +552,11 @@ defmodule ReverseIt.Config do
 
   defp valid_number?(value, :positive_integer), do: is_integer(value) and value > 0
   defp valid_number?(value, :non_negative_integer), do: is_integer(value) and value >= 0
+  defp valid_number?(:infinity, :positive_integer_or_infinity), do: true
+
+  defp valid_number?(value, :positive_integer_or_infinity),
+    do: valid_number?(value, :positive_integer)
+
   defp valid_number?(:infinity, :non_negative_integer_or_infinity), do: true
 
   defp valid_number?(value, :non_negative_integer_or_infinity),
@@ -535,8 +565,22 @@ defmodule ReverseIt.Config do
   defp describe_number_type(:positive_integer), do: "a positive integer"
   defp describe_number_type(:non_negative_integer), do: "a non-negative integer"
 
+  defp describe_number_type(:positive_integer_or_infinity),
+    do: "a positive integer or :infinity"
+
   defp describe_number_type(:non_negative_integer_or_infinity),
     do: "a non-negative integer or :infinity"
+
+  defp validate_websocket_rate_config(%{
+         max_websocket_frames_per_second: rate,
+         max_websocket_frame_burst: :infinity
+       })
+       when is_integer(rate) do
+    {:error,
+     "max_websocket_frame_burst must be a positive integer when max_websocket_frames_per_second is finite"}
+  end
+
+  defp validate_websocket_rate_config(_config), do: :ok
 
   defp valid_header?(name, value) do
     :binary.match(name, [":", "\n", "\r", "\x00"]) == :nomatch and
