@@ -332,8 +332,9 @@ identities. The shared direct transport also supports pinning WebSocket upstream
 - `:strip_path` - Path prefix to strip from incoming requests
 - `:connect_timeout` - Backend connection timeout in milliseconds (default: 5,000)
 - `:pool_timeout` - Finch pool checkout timeout in milliseconds (default: 5,000)
-- `:response_header_timeout` - Time to wait for backend response headers in streaming paths (default: 30,000)
+- `:response_header_timeout` - Wall-clock deadline to receive backend response headers (default: 30,000)
 - `:upstream_idle_timeout` - Rolling idle timeout while receiving backend data (default: 55,000)
+- `:upstream_response_timeout` - Total wall-clock deadline for receiving a backend response in milliseconds, or `:infinity` (default: `:infinity`)
 - `:upstream_send_timeout` - Socket write timeout for direct one-shot HTTP and WebSocket connections (default: 55,000). For pooled HTTP, set this on the supervisor child instead. This bounds blocked writes independently of receive timeouts; it does not add full-duplex forwarding of early backend responses.
 - `:request_body_read_timeout` - Rolling timeout while reading client request bodies (default: 55,000)
 - `:max_request_body_size` - Maximum request body size in bytes (default: 104,857,600 / 100MB, `:infinity` for unlimited)
@@ -352,6 +353,8 @@ identities. The shared direct transport also supports pinning WebSocket upstream
 - `:websocket_backend_upgrade_timeout` - Backend WebSocket upgrade timeout (default: 5,000)
 - `:max_websocket_upgrade_response_body_size` - Maximum buffered backend upgrade rejection body (default: 65,536 / 64KB). Must be a finite non-negative integer; a smaller `:max_response_body_size` also applies. Oversized rejections use `:error_response` instead of buffering indefinitely.
 - `:max_websocket_frame_size` - Maximum WebSocket frame/message size (default: 16,777,216 / 16MB)
+- `:max_websocket_frames_per_second` - Maximum WebSocket frames per second per direction, or `:infinity` to disable (default: 1,000)
+- `:max_websocket_frame_burst` - Maximum WebSocket frame burst and single-read frame budget per direction, or `:infinity` (default: `:max_websocket_frames_per_second`)
 - `:max_websocket_pending_bytes` - Maximum bytes buffered before backend upgrade completes (default: 1,048,576 / 1MB)
 - `:max_websocket_pending_frames` - Maximum frame count buffered before backend upgrade completes (default: 16)
 - `:websocket_compress` - Negotiate client WebSocket compression (default: `false`)
